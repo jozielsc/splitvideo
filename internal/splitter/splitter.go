@@ -40,8 +40,8 @@ const (
 	StageConvert Stage = "Convertendo para MP4"
 	StageSplit   Stage = "Dividindo"
 	StageCopy    Stage = "Copiando"
-	StageVerify  Stage = "Verificando integridade"
-	StageHash    Stage = "Calculando SHA-256"
+	StageVerify  Stage = "Verificando"
+	StageHash    Stage = "Finalizando"
 	StageDone    Stage = "Concluído"
 )
 
@@ -81,6 +81,9 @@ func (e *OutputExistsError) Error() string {
 
 // GOPTooLargeError is re-exported for callers (errors.As).
 type GOPTooLargeError = planner.GOPTooLargeError
+
+// ErrUnreadable means the file could not be read as a video (or audio).
+var ErrUnreadable = errors.New("o arquivo não parece ser um vídeo")
 
 // Split processes one source file.
 func Split(ctx context.Context, tools ffbin.Tools, src, destDir string, opt Options, onProgress func(Progress)) (*Result, error) {
@@ -182,10 +185,13 @@ func (j *job) run() (*Result, error) {
 	j.prog.set(StageAnalyze, 0)
 	info, err := probe.Probe(ctx, j.tools, j.src)
 	if err != nil {
-		return nil, fmt.Errorf("não foi possível ler o vídeo: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w (%v)", ErrUnreadable, err)
 	}
 	if _, ok := info.RefStream(); !ok {
-		return nil, errors.New("o arquivo não contém vídeo nem áudio")
+		return nil, fmt.Errorf("%w (sem vídeo nem áudio)", ErrUnreadable)
 	}
 	data := report.Data{
 		Generated:      time.Now(),

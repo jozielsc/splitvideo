@@ -4,7 +4,7 @@ package ui
 import (
 	"context"
 	_ "embed"
-	"fmt"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +29,12 @@ import (
 // AppID identifies the app (preferences are stored under it).
 const AppID = "local.splitvideo"
 
+// Author is shown on the "Sobre" screen.
+const Author = "Joziel Duzzioni Costa"
+
+// RepoURL is the project page shown on the "Sobre" screen.
+const RepoURL = "https://github.com/jozielsc/splitvideo"
+
 //go:embed icon.svg
 var iconSVG []byte
 
@@ -43,11 +49,15 @@ var VideoExts = []string{".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts",
 // Size presets in MB.
 var presets = []int{10, 25, 50, 100}
 
+// maxSizeDigits limits the size field (up to 999999 MB).
+const maxSizeDigits = 6
+
+const defaultSizeMB = "25"
+
 const (
 	prefSourceDir = "lastSourceDir"
 	prefDestDir   = "lastDestDir"
 	prefSizeMB    = "lastSizeMB"
-	prefConvert   = "convert"
 	prefReport    = "report"
 )
 
@@ -68,19 +78,19 @@ type UI struct {
 	list    *widget.List
 	sel     int
 
-	dest     *widget.Entry
-	size     *widget.Entry
-	convert  *widget.Check
-	report   *widget.Check
-	start    *widget.Button
-	cancelB  *widget.Button
-	inputs   []fyne.Disableable
-	overall  *widget.ProgressBar
-	current  *widget.ProgressBar
-	status   *widget.Label
-	empty    *widget.Label
-	running  bool
-	cancelFn context.CancelFunc
+	dest       *widget.Entry
+	size       *sizeEntry
+	presetBtns map[int]*widget.Button
+	convert    *widget.Check
+	report     *widget.Check
+	start      *widget.Button
+	cancelB    *widget.Button
+	inputs     []fyne.Disableable
+	progress   *widget.ProgressBar
+	status     *widget.Label
+	empty      *widget.Label
+	running    bool
+	cancelFn   context.CancelFunc
 
 	toolsOnce sync.Once
 	tools     ffbin.Tools
@@ -100,7 +110,7 @@ func New(a fyne.App, version string) *UI {
 	u := &UI{app: a, version: version, sel: -1}
 	u.win = a.NewWindow("SplitVideo — Dividir vídeo por tamanho")
 	u.win.SetContent(u.build())
-	u.win.Resize(fyne.NewSize(780, 640))
+	u.win.Resize(fyne.NewSize(760, 560))
 	u.win.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		if u.running {
 			return
@@ -118,14 +128,14 @@ func New(a fyne.App, version string) *UI {
 			u.win.Close()
 			return
 		}
-		dialog.ShowConfirm("Processamento em andamento", "Cancelar a divisão em andamento e sair?\nNenhum arquivo parcial será mantido.", func(ok bool) {
+		dialog.ShowConfirm("Divisão em andamento", "Cancelar a divisão e sair?", func(ok bool) {
 			if ok {
 				u.cancelFn()
 				u.win.Close()
 			}
 		}, u.win)
 	})
-	// Extract ffmpeg in the background on first run so the first job starts fast.
+	// Prepare ffmpeg in the background on first run so the first job starts fast.
 	go func() { _, _ = u.resolveTools() }()
 	return u
 }
@@ -133,7 +143,7 @@ func New(a fyne.App, version string) *UI {
 func (u *UI) build() fyne.CanvasObject {
 	p := u.app.Preferences()
 
-	// --- Sources ---
+	// --- Videos ---
 	u.list = widget.NewList(
 		func() int { return len(u.sources) },
 		func() fyne.CanvasObject {
@@ -154,12 +164,12 @@ func (u *UI) build() fyne.CanvasObject {
 	)
 	u.list.OnSelected = func(id widget.ListItemID) { u.sel = id }
 	u.list.OnUnselected = func(widget.ListItemID) { u.sel = -1 }
-	u.empty = widget.NewLabelWithStyle("Adicione vídeos pelos botões abaixo ou arraste arquivos para esta janela.",
+	u.empty = widget.NewLabelWithStyle("Arraste vídeos para cá ou use os botões abaixo.",
 		fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
 	u.empty.Wrapping = fyne.TextWrapWord
 
-	addFile := widget.NewButtonWithIcon("Adicionar vídeo…", theme.ContentAddIcon(), u.pickFile)
-	addDir := widget.NewButtonWithIcon("Adicionar pasta…", theme.FolderOpenIcon(), u.pickSourceDir)
+	addFile := widget.NewButtonWithIcon("Adicionar vídeo", theme.ContentAddIcon(), u.pickFile)
+	addDir := widget.NewButtonWithIcon("Adicionar pasta", theme.FolderOpenIcon(), u.pickSourceDir)
 	remove := widget.NewButtonWithIcon("Remover", theme.ContentRemoveIcon(), func() {
 		if u.sel >= 0 && u.sel < len(u.sources) {
 			u.sources = slices.Delete(u.sources, u.sel, u.sel+1)
@@ -172,72 +182,128 @@ func (u *UI) build() fyne.CanvasObject {
 		u.list.UnselectAll()
 		u.refreshSources()
 	})
-	sourceBox := container.NewBorder(nil,
+	videos := container.NewBorder(nil,
 		container.NewHBox(addFile, addDir, remove, clear), nil, nil,
 		container.NewStack(u.empty, u.list))
 
 	// --- Destination ---
 	u.dest = widget.NewEntry()
-	u.dest.SetPlaceHolder("Pasta onde as partes serão salvas")
+	u.dest.SetPlaceHolder("Escolha a pasta onde as partes serão salvas")
 	u.dest.SetText(p.StringWithFallback(prefDestDir, ""))
-	pickDest := widget.NewButtonWithIcon("Escolher…", theme.FolderOpenIcon(), u.pickDestDir)
+	pickDest := widget.NewButtonWithIcon("Escolher", theme.FolderOpenIcon(), u.pickDestDir)
 
-	// --- Size ---
-	u.size = widget.NewEntry()
-	u.size.SetText(p.StringWithFallback(prefSizeMB, "25"))
+	// --- Size: whole MB only, with highlighted presets ---
+	u.size = newSizeEntry()
 	u.size.Validator = func(s string) error { _, err := ParseMB(s); return err }
-	sizeRow := container.NewHBox()
-	var presetButtons []fyne.Disableable
+	u.size.OnChanged = func(string) { u.updatePresets() }
+	sizeRow := container.NewHBox(container.NewGridWrap(fyne.NewSize(90, u.size.MinSize().Height), u.size),
+		widget.NewLabel("MB"))
+	u.presetBtns = map[int]*widget.Button{}
+	var presetDis []fyne.Disableable
+	presetBox := container.NewHBox()
 	for _, mb := range presets {
-		b := widget.NewButton(fmt.Sprintf("%d MB", mb), func() { u.size.SetText(strconv.Itoa(mb)) })
-		sizeRow.Add(b)
-		presetButtons = append(presetButtons, b)
+		b := widget.NewButton(strconv.Itoa(mb)+" MB", func() { u.size.SetText(strconv.Itoa(mb)) })
+		u.presetBtns[mb] = b
+		presetBox.Add(b)
+		presetDis = append(presetDis, b)
 	}
-	sizeLine := container.NewBorder(nil, nil, nil, sizeRow, u.size)
+	sizeRow.Add(presetBox)
+	saved := p.StringWithFallback(prefSizeMB, defaultSizeMB)
+	if _, err := ParseMB(saved); err != nil {
+		saved = defaultSizeMB
+	}
+	u.size.SetText(saved)
+	u.updatePresets()
 
 	// --- Options ---
-	u.convert = widget.NewCheck("Converter para MP4 (H.264/AAC)", nil)
-	u.convert.SetChecked(p.BoolWithFallback(prefConvert, false))
-	convertHelp := widget.NewLabel("Use se o sistema do tribunal recusar o formato do vídeo, ou se o app avisar que um trecho\n" +
-		"entre keyframes é maior que o limite. É mais lento e recodifica o vídeo.")
-	convertHelp.Importance = widget.LowImportance
-	u.report = widget.NewCheck("Gerar relatório com SHA-256 (recomendado)", nil)
+	// "Converter" always starts unchecked: it is only needed in rare cases.
+	u.convert = widget.NewCheck("Converter para MP4 (só se o sistema não aceitar o vídeo)", nil)
+	u.report = widget.NewCheck("Gerar relatório de conferência", nil)
 	u.report.SetChecked(p.BoolWithFallback(prefReport, true))
 
 	form := widget.NewForm(
-		widget.NewFormItem("Destino", container.NewBorder(nil, nil, nil, pickDest, u.dest)),
-		widget.NewFormItem("Tamanho máximo\npor parte (MB)", sizeLine),
-		widget.NewFormItem("Opções", container.NewVBox(u.convert, convertHelp, u.report)),
+		widget.NewFormItem("Salvar em", container.NewBorder(nil, nil, nil, pickDest, u.dest)),
+		widget.NewFormItem("Tamanho máximo", sizeRow),
+		widget.NewFormItem("", container.NewVBox(u.convert, u.report)),
 	)
 
 	// --- Actions and progress ---
 	u.start = widget.NewButtonWithIcon("Dividir", theme.MediaPlayIcon(), u.startJobs)
-	u.start.Importance = widget.HighImportance
+	u.start.Importance = widget.SuccessImportance
 	u.cancelB = widget.NewButtonWithIcon("Cancelar", theme.CancelIcon(), u.askCancel)
 	u.cancelB.Disable()
 	about := widget.NewButtonWithIcon("Sobre", theme.InfoIcon(), u.showAbout)
-	u.overall = widget.NewProgressBar()
-	u.current = widget.NewProgressBar()
-	u.status = widget.NewLabel("Pronto.")
+	u.progress = widget.NewProgressBar()
+	u.progress.Hide() // shown once the first job starts
+	u.status = widget.NewLabel("")
 	u.status.Truncation = fyne.TextTruncateEllipsis
 
-	u.inputs = append([]fyne.Disableable{addFile, addDir, remove, clear, u.dest, pickDest, u.size, u.convert, u.report, u.start}, presetButtons...)
+	u.inputs = append([]fyne.Disableable{addFile, addDir, remove, clear, u.dest, pickDest, u.size, u.convert, u.report, u.start}, presetDis...)
 
-	progress := widget.NewForm(
-		widget.NewFormItem("Arquivo atual", u.current),
-		widget.NewFormItem("Total", u.overall),
-	)
 	bottom := container.NewVBox(
 		widget.NewSeparator(),
 		form,
 		widget.NewSeparator(),
-		progress,
+		u.progress,
 		u.status,
 		container.NewBorder(nil, nil, about, container.NewHBox(u.cancelB, u.start)),
 	)
-	title := widget.NewLabelWithStyle("Vídeos de origem", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	title := widget.NewLabelWithStyle("Vídeos", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	u.refreshSources()
-	return container.NewPadded(container.NewBorder(title, bottom, nil, nil, sourceBox))
+	return container.NewPadded(container.NewBorder(title, bottom, nil, nil, videos))
+}
+
+// updatePresets highlights the preset button matching the typed size.
+func (u *UI) updatePresets() {
+	cur, _ := strconv.Atoi(strings.TrimSpace(u.size.Text))
+	for mb, b := range u.presetBtns {
+		want := widget.MediumImportance
+		if mb == cur {
+			want = widget.HighImportance
+		}
+		if b.Importance != want {
+			b.Importance = want
+			b.Refresh()
+		}
+	}
+}
+
+// sizeEntry accepts only digits (typed or pasted).
+type sizeEntry struct {
+	widget.Entry
+}
+
+func newSizeEntry() *sizeEntry {
+	e := &sizeEntry{}
+	e.ExtendBaseWidget(e)
+	return e
+}
+
+func (e *sizeEntry) TypedRune(r rune) {
+	if r >= '0' && r <= '9' && len(e.Text) < maxSizeDigits {
+		e.Entry.TypedRune(r)
+	}
+}
+
+func (e *sizeEntry) TypedShortcut(s fyne.Shortcut) {
+	if paste, ok := s.(*fyne.ShortcutPaste); ok {
+		if !onlyDigits(paste.Clipboard.Content()) || len(e.Text)+len(paste.Clipboard.Content()) > maxSizeDigits {
+			return
+		}
+	}
+	e.Entry.TypedShortcut(s)
+}
+
+func onlyDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func sourceInfo(s *source) string {
@@ -389,7 +455,7 @@ func (u *UI) pickSourceDir() {
 			dialog.ShowInformation("Nenhum vídeo", "Nenhum vídeo novo encontrado nesta pasta.", u.win)
 		}
 	}, u.win)
-	d.SetTitleText("Adicionar todos os vídeos de uma pasta")
+	d.SetTitleText("Adicionar os vídeos de uma pasta")
 	d.SetConfirmText("Adicionar")
 	d.SetDismissText("Cancelar")
 	if l := u.startDir(prefSourceDir); l != nil {
@@ -406,7 +472,7 @@ func (u *UI) pickDestDir() {
 		}
 		u.dest.SetText(l.Path())
 	}, u.win)
-	d.SetTitleText("Pasta de destino")
+	d.SetTitleText("Salvar as partes em")
 	d.SetConfirmText("Escolher")
 	d.SetDismissText("Cancelar")
 	pref := prefDestDir
@@ -421,43 +487,40 @@ func (u *UI) pickDestDir() {
 }
 
 func (u *UI) showAbout() {
-	ff := "não encontrado"
-	if t, err := u.resolveTools(); err == nil {
-		ff = t.Version
-		if ff == "" {
-			ff = "do sistema (" + t.FFmpeg + ")"
-		}
-	}
-	src := ""
-	if m, err := ffbin.EmbeddedManifest(); err == nil {
-		src = m.Source
-	}
-	text := fmt.Sprintf("**SplitVideo %s**\n\nDivide vídeos em partes de tamanho máximo, sem recodificar e sem perder nenhum trecho: "+
-		"cada parte termina no último keyframe que cabe no limite e a próxima começa exatamente ali.\n\n"+
-		"ffmpeg embutido: %s\n\nEste programa usa o FFmpeg (https://ffmpeg.org), licenciado sob a GNU GPL versão 3. "+
-		"O código-fonte do build usado está disponível em %s e em https://github.com/BtbN/FFmpeg-Builds.", u.version, ff, src)
-	rt := widget.NewRichTextFromMarkdown(text)
-	rt.Wrapping = fyne.TextWrapWord
-	d := dialog.NewCustom("Sobre", "Fechar", container.NewVScroll(rt), u.win)
-	d.Resize(fyne.NewSize(560, 360))
+	name := widget.NewLabelWithStyle("SplitVideo "+u.version, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	desc := widget.NewLabel("Divide vídeos em partes menores, sem perder nenhum trecho, " +
+		"para envio a sistemas com limite de tamanho de arquivo.")
+	desc.Wrapping = fyne.TextWrapWord
+	author := widget.NewLabel("Autor: " + Author)
+	repo, _ := url.Parse(RepoURL)
+	ffmpeg, _ := url.Parse("https://ffmpeg.org")
+	credits := widget.NewLabel("Utiliza o FFmpeg, distribuído sob a licença GNU GPL.")
+	credits.Wrapping = fyne.TextWrapWord
+	content := container.NewVBox(
+		name, desc, author,
+		widget.NewSeparator(),
+		credits,
+		container.NewHBox(widget.NewHyperlink("Página do projeto", repo), widget.NewHyperlink("ffmpeg.org", ffmpeg)),
+	)
+	d := dialog.NewCustom("Sobre", "Fechar", content, u.win)
+	d.Resize(fyne.NewSize(460, content.MinSize().Height+120))
 	d.Show()
 }
 
-// ParseMB parses a size in MB ("25", "25,5", "25.5") and returns bytes (MB = 10^6).
+// ParseMB parses a whole, positive number of MB and returns bytes (MB = 10^6).
 func ParseMB(s string) (int64, error) {
-	s = strings.TrimSpace(strings.Replace(s, ",", ".", 1))
-	s = strings.TrimSuffix(strings.TrimSuffix(strings.ToUpper(s), "MB"), " ")
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return 0, fmt.Errorf("informe um número em MB, por exemplo 25")
+	s = strings.TrimSpace(s)
+	if !onlyDigits(s) {
+		return 0, errors.New("informe um número inteiro de MB, por exemplo 25")
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || len(s) > maxSizeDigits {
+		return 0, errors.New("valor muito grande")
 	}
 	if v < 1 {
-		return 0, fmt.Errorf("o mínimo é 1 MB")
+		return 0, errors.New("o mínimo é 1 MB")
 	}
-	if v > 1_000_000 {
-		return 0, fmt.Errorf("valor muito grande")
-	}
-	return int64(v * 1e6), nil
+	return v * 1_000_000, nil
 }
 
 func upper(xs []string) []string {

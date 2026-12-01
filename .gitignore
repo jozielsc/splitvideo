@@ -1,0 +1,9 @@
+# direnv (layout go)
+.direnv/
+# build
+dist/
+# ffmpeg embutido (gerado por make ffmpeg)
+internal/ffbin/assets/ffmpeg.tar.xz
+internal/ffbin/assets/manifest.json
+internal/ffbin/assets/FFMPEG_LICENSE.txt
+*.tmp
